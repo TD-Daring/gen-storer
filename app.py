@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-⚡ SPYRO GUEST STORE — Fixed Master ID Manager (store_bot_v5.py) ⚡
+⚡ SPYRO GUEST STORE — Password-Protected ID Manager (store_bot_v6.py) ⚡
 Developer : 🜲 𝗦𝗣𝗬𝗥𝗢 !!
-Fixes     :
+Updates   :
+  - ADMIN_IDS system completely removed
+  - Password protection before delivering/exporting IDs (pass: spyjagriti)
   - Fixed /get 2-step interactive session (safe callback parsing + 120s menu timeout)
   - Fixed bucket transfer (Fresh -> Tested -> Work) using exact dict keys (no KeyError)
-  - Fixed Neon Postgres / Local JSON save reliability with safe bucket normalization
   - Fixed duplicate pinned dashboard spam ("message is not modified" handled cleanly)
   - Kept POST /ingest, /health, /check, /export, /backup, /reset, /cleanup intact
 """
@@ -30,18 +31,14 @@ try:
 except ImportError:
     psycopg2 = None
 
-# ==================== CONFIG (SET IN RENDER ENV) ====================
+# ==================== CONFIG (NO ADMIN_IDS NEEDED) ====================
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-ADMIN_IDS = [
-    int(v.strip())
-    for v in os.environ.get("ADMIN_IDS", "").split(",")
-    if v.strip().isdigit()
-]
+ACCESS_PASSWORD = os.environ.get("ACCESS_PASSWORD", "spyjagriti").strip()
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()  # Optional Neon Postgres URL
 PORT = int(os.environ.get("PORT", "8080"))
 AUTO_DELETE_SEC = 45
 GET_MENU_TIMEOUT_SEC = 120
-# ====================================================================
+# ======================================================================
 
 if not TELEGRAM_BOT_TOKEN:
     print("❌ ERROR: Set TELEGRAM_BOT_TOKEN in Environment.", flush=True)
@@ -58,6 +55,7 @@ os.makedirs(EXPORT_DIR, exist_ok=True)
 
 _DB_LOCK = threading.Lock()
 _DASH_LOCK = threading.Lock()
+_PENDING_AUTH: Dict[int, Dict[str, Any]] = {}  # chat_id -> pending action waiting for password
 bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN, parse_mode="HTML")
 
 
@@ -176,12 +174,14 @@ def _dashboard_text() -> str:
         f"🟢 <b>Fresh IDs   :</b> <code>{fresh}</code>\n"
         f"🟡 <b>Tested IDs  :</b> <code>{tested}</code>\n"
         f"🔵 <b>Work (Used) :</b> <code>{work}</code>\n"
+        f"🔒 <b>Protection  :</b> <code>Password Locked</code>\n"
         f"🕒 <b>Last Update :</b> <code>{now_s}</code>\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
         "📌 <b>Commands:</b>\n"
         "🔹 <i>Send .txt / .json or uid:pass</i> — Auto merge into Fresh\n"
-        "🔹 <code>/get &lt;count&gt;</code> — Interactive 2-step session\n"
+        "🔹 <code>/get &lt;count&gt;</code> — Interactive 2-step session (Password required)\n"
         "🔹 <code>/stats</code> — Live dashboard refresh\n"
+        "🔹 <code>/repin</code> — Force-send &amp; pin fresh dashboard\n"
         "🔹 <code>/check</code> — 3 random Fresh IDs (bina move kiye)\n"
         "🔹 <code>/export</code> — Fresh / Tested / Work / All export\n"
         "🔹 <code>/backup</code> — Full JSON backup\n"
@@ -224,66 +224,7 @@ def _update_live_dashboard(chat_id: int = None, force_new: bool = False):
             print(f"[DASH SEND WARN] {e}", flush=True)
 
 
-# ==================== PREMIUM CARD FORMATTER ====================
-def format_account_card(idx: int, total: int, acc: Dict[str, Any]) -> str:
-    status = str(acc.get("status") or ("ACTIVE" if acc.get("activated", acc.get("activation", True)) else "NON-ACTIVE"))
-    badge = "🟢 <b>ACTIVE</b>" if status.upper() == "ACTIVE" else "🟣 <b>NON-ACTIVE</b>"
-    name = acc.get("nickname") or acc.get("name") or "-"
-    uid = acc.get("uid") or "-"
-    pw = acc.get("password") or "-"
-    game_id = acc.get("account_id") or "-"
-    region = acc.get("region") or "-"
-    level = acc.get("level")
-    lvl_txt = f"Lvl {level}" if level is not None else "Lvl -"
-
-    eq = acc.get("equip_status") or {}
-    if isinstance(eq, dict) and eq:
-        eq_ok = sum(1 for v in eq.values() if v)
-        eq_txt = f"{eq_ok}/{len(eq)}"
-    else:
-        eq_txt = "-"
-
-    bio_mark = "✅" if acc.get("bio_status") else "⚠️"
-    return (
-        f"⚡ <b>𝗦𝗣𝗬𝗥𝗢 𝗚𝗨𝗘𝗦𝗧 #{idx}/{total}</b> ⚡\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🔥 <b>Status :</b> {badge}\n"
-        f"👤 <b>Name :</b> <code>{html.escape(str(name))}</code>\n"
-        f"🆔 <b>UID :</b> <code>{html.escape(str(uid))}</code>\n"
-        f"🔑 <b>Pass :</b> <code>{html.escape(str(pw))}</code>\n"
-        f"🎮 <b>Game ID :</b> <code>{html.escape(str(game_id))}</code>\n"
-        f"🌍 <b>Region :</b> <code>{html.escape(str(region))}</code>  |  ⭐ <code>{lvl_txt}</code>\n"
-        f"🎭 <b>Equip :</b> <code>{eq_txt}</code>  |  📝 <b>Bio :</b> {bio_mark}\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"👑 <i>Powered by 🜲 𝗦𝗣𝗬𝗥𝗢 !!</i>"
-    )
-
-
-def _send_check_cards(chat_id: int, req_msg_id: int = None):
-    if req_msg_id:
-        _schedule_delete(chat_id, req_msg_id, AUTO_DELETE_SEC)
-    with _DB_LOCK:
-        db = _load_db()
-    fresh_list = [v for v in db.values() if isinstance(v, dict) and _norm_bucket(v.get("bucket")) == "fresh"]
-    if not fresh_list:
-        _send_temp(chat_id, "⚠️ <b>Koi Fresh ID nahi hai check karne ke liye!</b>")
-        return
-    sample = random.sample(fresh_list, min(3, len(fresh_list)))
-    for i, acc in enumerate(sample, 1):
-        try:
-            sent = bot.send_message(chat_id, format_account_card(i, len(sample), acc))
-            _schedule_delete(chat_id, sent.message_id, AUTO_DELETE_SEC)
-        except Exception:
-            pass
-
-
 # ==================== HELPERS ====================
-def _is_allowed(user_id: int) -> bool:
-    if not ADMIN_IDS:
-        return True
-    return user_id in ADMIN_IDS
-
-
 def _safe_delete(chat_id: int, message_id: int):
     try:
         bot.delete_message(chat_id, message_id)
@@ -306,6 +247,23 @@ def _send_temp(chat_id: int, text: str, req_msg_id: int = None, reply_markup=Non
         return sent
     except Exception:
         return None
+
+
+def _request_password(chat_id: int, action: str, payload: Dict[str, Any] = None, req_msg_id: int = None):
+    if req_msg_id:
+        _safe_delete(chat_id, req_msg_id)
+    prompt = bot.send_message(
+        chat_id,
+        "🔒 <b>Password Required</b>\n"
+        "ID access karne ke liye password send karein:"
+    )
+    _PENDING_AUTH[chat_id] = {
+        "action": action,
+        "payload": payload or {},
+        "prompt_msg_id": prompt.message_id,
+        "ts": time.time(),
+    }
+    _schedule_delete(chat_id, prompt.message_id, GET_MENU_TIMEOUT_SEC)
 
 
 def _cleanup_exports() -> int:
@@ -405,6 +363,104 @@ def _merge_records(records: List[Dict[str, Any]], source_name: str, chat_id: int
     return added, skipped, total, fresh, tested, work
 
 
+# ==================== PREMIUM CARD FORMATTER ====================
+def format_account_card(idx: int, total: int, acc: Dict[str, Any]) -> str:
+    status = str(acc.get("status") or ("ACTIVE" if acc.get("activated", acc.get("activation", True)) else "NON-ACTIVE"))
+    badge = "🟢 <b>ACTIVE</b>" if status.upper() == "ACTIVE" else "🟣 <b>NON-ACTIVE</b>"
+    name = acc.get("nickname") or acc.get("name") or "-"
+    uid = acc.get("uid") or "-"
+    pw = acc.get("password") or "-"
+    game_id = acc.get("account_id") or "-"
+    region = acc.get("region") or "-"
+    level = acc.get("level")
+    lvl_txt = f"Lvl {level}" if level is not None else "Lvl -"
+
+    eq = acc.get("equip_status") or {}
+    if isinstance(eq, dict) and eq:
+        eq_ok = sum(1 for v in eq.values() if v)
+        eq_txt = f"{eq_ok}/{len(eq)}"
+    else:
+        eq_txt = "-"
+
+    bio_mark = "✅" if acc.get("bio_status") else "⚠️"
+    return (
+        f"⚡ <b>𝗦𝗣𝗬𝗥𝗢 𝗚𝗨𝗘𝗦𝗧 #{idx}/{total}</b> ⚡\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"🔥 <b>Status :</b> {badge}\n"
+        f"👤 <b>Name :</b> <code>{html.escape(str(name))}</code>\n"
+        f"🆔 <b>UID :</b> <code>{html.escape(str(uid))}</code>\n"
+        f"🔑 <b>Pass :</b> <code>{html.escape(str(pw))}</code>\n"
+        f"🎮 <b>Game ID :</b> <code>{html.escape(str(game_id))}</code>\n"
+        f"🌍 <b>Region :</b> <code>{html.escape(str(region))}</code>  |  ⭐ <code>{lvl_txt}</code>\n"
+        f"🎭 <b>Equip :</b> <code>{eq_txt}</code>  |  📝 <b>Bio :</b> {bio_mark}\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"👑 <i>Powered by 🜲 𝗦𝗣𝗬𝗥𝗢 !!</i>"
+    )
+
+
+def _send_check_cards(chat_id: int):
+    with _DB_LOCK:
+        db = _load_db()
+    fresh_list = [v for v in db.values() if isinstance(v, dict) and _norm_bucket(v.get("bucket")) == "fresh"]
+    if not fresh_list:
+        _send_temp(chat_id, "⚠️ <b>Koi Fresh ID nahi hai check karne ke liye!</b>")
+        return
+    sample = random.sample(fresh_list, min(3, len(fresh_list)))
+    for i, acc in enumerate(sample, 1):
+        try:
+            sent = bot.send_message(chat_id, format_account_card(i, len(sample), acc))
+            _schedule_delete(chat_id, sent.message_id, AUTO_DELETE_SEC)
+        except Exception:
+            pass
+
+
+def _do_backup(chat_id: int):
+    with _DB_LOCK:
+        db = _load_db()
+    if not db:
+        _send_temp(chat_id, "📭 <b>Store abhi khali hai!</b> Pehle koi file upload karein.")
+        return
+    bpath = os.path.join(EXPORT_DIR, f"SPYRO_STORE_BACKUP_{int(time.time())}.json")
+    try:
+        with open(bpath, "w", encoding="utf-8") as f:
+            json.dump(db, f, indent=2, ensure_ascii=False)
+        with open(bpath, "rb") as f:
+            bot.send_document(chat_id, f, caption=f"💾 <b>SPYRO GUEST STORE — Master Backup</b> (<code>{len(db)}</code> IDs)")
+    finally:
+        if os.path.exists(bpath):
+            os.remove(bpath)
+
+
+def _show_export_menu(chat_id: int):
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton("🟢 Fresh", callback_data="exp_fresh"),
+        types.InlineKeyboardButton("🟡 Tested", callback_data="exp_tested"),
+        types.InlineKeyboardButton("🔵 Work", callback_data="exp_work"),
+        types.InlineKeyboardButton("📦 All IDs", callback_data="exp_all"),
+    )
+    _send_temp(chat_id, "📤 <b>Kaunsi bucket ki file export karni hai?</b>", reply_markup=kb)
+
+
+def _do_reset(chat_id: int, target: str):
+    moved = 0
+    with _DB_LOCK:
+        db = _load_db()
+        for k, rec in db.items():
+            if not isinstance(rec, dict):
+                continue
+            cur_b = _norm_bucket(rec.get("bucket"))
+            if target == "all" or cur_b == target:
+                if cur_b != "fresh":
+                    db[k]["bucket"] = "fresh"
+                    moved += 1
+        if moved > 0:
+            _save_db(db)
+    if moved > 0:
+        _update_live_dashboard(chat_id=chat_id)
+    _send_temp(chat_id, f"♻️ <b>Reset Done!</b> <code>{moved}</code> IDs wapas 🟢 <b>Fresh</b> mein move kar di gayi hain.")
+
+
 def _main_menu_kb() -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup(row_width=2)
     kb.add(
@@ -416,68 +472,104 @@ def _main_menu_kb() -> types.InlineKeyboardMarkup:
     return kb
 
 
+# ==================== INTERACTIVE /GET SESSION ====================
+def _ask_source(chat_id: int, count: int):
+    with _DB_LOCK:
+        db = _load_db()
+    _, fresh, tested, _ = _get_counts(db)
+
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton(f"🟢 Fresh IDs ({fresh})", callback_data=f"src:fresh:{count}"),
+        types.InlineKeyboardButton(f"🟡 Tested IDs ({tested})", callback_data=f"src:tested:{count}"),
+    )
+    kb.add(types.InlineKeyboardButton("❌ Cancel", callback_data="cancel_get"))
+
+    sent = bot.send_message(
+        chat_id,
+        f"⚡ <b>𝗦𝗣𝗬𝗥𝗢 𝗦𝗘𝗦𝗦𝗜𝗢𝗡 — 𝗦𝗧𝗘𝗣 𝟭/𝟮</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"🔢 <b>Requested :</b> <code>{count}</code> IDs\n\n"
+        f"❓ <b>Kaunsi IDs nikaalni hain?</b>",
+        reply_markup=kb
+    )
+    _schedule_delete(chat_id, sent.message_id, GET_MENU_TIMEOUT_SEC)
+
+
 # ==================== COMMANDS ====================
 @bot.message_handler(commands=["start", "help"])
 def handle_start(message):
-    if not _is_allowed(message.from_user.id):
-        return
     _schedule_delete(message.chat.id, message.message_id, AUTO_DELETE_SEC)
     _update_live_dashboard(chat_id=message.chat.id, force_new=False)
 
 
 @bot.message_handler(commands=["repin"])
 def handle_repin(message):
-    if not _is_allowed(message.from_user.id):
-        return
     _schedule_delete(message.chat.id, message.message_id, AUTO_DELETE_SEC)
     _update_live_dashboard(chat_id=message.chat.id, force_new=True)
 
 
 @bot.message_handler(commands=["stats"])
 def handle_stats(message):
-    if not _is_allowed(message.from_user.id):
-        return
     _schedule_delete(message.chat.id, message.message_id, AUTO_DELETE_SEC)
     _update_live_dashboard(chat_id=message.chat.id, force_new=False)
 
 
 @bot.message_handler(commands=["cleanup"])
 def handle_cleanup(message):
-    if not _is_allowed(message.from_user.id):
-        return
     removed = _cleanup_exports()
     _send_temp(message.chat.id, f"🧹 <b>Cleanup Done!</b> <code>{removed}</code> temp export files removed.", message.message_id)
 
 
-@bot.message_handler(commands=["backup"])
-def handle_backup(message):
-    if not _is_allowed(message.from_user.id):
+@bot.message_handler(commands=["get"])
+def handle_get(message):
+    parts = message.text.split()
+    if len(parts) < 2:
+        _send_temp(message.chat.id, "❌ <b>Use:</b> <code>/get &lt;count&gt;</code>\n<i>Example:</i> <code>/get 5</code>", message.message_id)
         return
-    _schedule_delete(message.chat.id, message.message_id, AUTO_DELETE_SEC)
-    with _DB_LOCK:
-        db = _load_db()
-    if not db:
-        _send_temp(message.chat.id, "📭 <b>Store abhi khali hai!</b> Pehle koi file upload karein.")
-        return
-    bpath = os.path.join(EXPORT_DIR, f"SPYRO_STORE_BACKUP_{int(time.time())}.json")
     try:
-        with open(bpath, "w", encoding="utf-8") as f:
-            json.dump(db, f, indent=2, ensure_ascii=False)
-        with open(bpath, "rb") as f:
-            bot.send_document(message.chat.id, f, caption=f"💾 <b>SPYRO GUEST STORE — Master Backup</b> (<code>{len(db)}</code> IDs)")
-    finally:
-        if os.path.exists(bpath):
-            os.remove(bpath)
+        count = int(parts[1])
+        if count <= 0:
+            raise ValueError()
+    except ValueError:
+        _send_temp(message.chat.id, "⚠️ <b>Sahi number daalein!</b> (e.g. <code>/get 5</code>)", message.message_id)
+        return
+    _request_password(message.chat.id, "get", {"count": count}, req_msg_id=message.message_id)
 
 
 @bot.message_handler(commands=["check"])
 def handle_check(message):
-    if not _is_allowed(message.from_user.id):
+    _request_password(message.chat.id, "check", req_msg_id=message.message_id)
+
+
+@bot.message_handler(commands=["export"])
+def handle_export(message):
+    _request_password(message.chat.id, "export", req_msg_id=message.message_id)
+
+
+@bot.message_handler(commands=["backup"])
+def handle_backup(message):
+    _request_password(message.chat.id, "backup", req_msg_id=message.message_id)
+
+
+@bot.message_handler(commands=["reset"])
+def handle_reset(message):
+    parts = message.text.split()
+    target = parts[1].lower() if len(parts) >= 2 else ""
+    if target not in ("tested", "work", "all"):
+        _send_temp(
+            message.chat.id,
+            "⚙️ <b>Use:</b>\n"
+            "<code>/reset tested</code> — Tested IDs ko wapas Fresh karein\n"
+            "<code>/reset work</code> — Work IDs ko wapas Fresh karein\n"
+            "<code>/reset all</code> — Saari IDs ko Fresh karein",
+            message.message_id
+        )
         return
-    _send_check_cards(message.chat.id, req_msg_id=message.message_id)
+    _request_password(message.chat.id, "reset", {"target": target}, req_msg_id=message.message_id)
 
 
-# ==================== FILE & MASTERBOT TEXT AUTO-MERGE ====================
+# ==================== FILE & TEXT HANDLER (PASSWORD CHECK + AUTO-MERGE) ====================
 @bot.message_handler(content_types=["document"])
 def handle_document(message):
     doc = message.document
@@ -521,120 +613,57 @@ def handle_document(message):
 
 @bot.message_handler(content_types=["text"])
 def handle_text_ingest(message):
+    chat_id = message.chat.id
     text = (message.text or "").strip()
     if not text or text.startswith("/"):
         return
+
+    # 1. Check if waiting for password
+    pending = _PENDING_AUTH.get(chat_id)
+    if pending:
+        # Expire after 120s
+        if time.time() - pending.get("ts", 0) > GET_MENU_TIMEOUT_SEC:
+            _PENDING_AUTH.pop(chat_id, None)
+        else:
+            _safe_delete(chat_id, message.message_id)
+            _safe_delete(chat_id, pending.get("prompt_msg_id"))
+            if text != ACCESS_PASSWORD:
+                _PENDING_AUTH.pop(chat_id, None)
+                _send_temp(chat_id, "❌ <b>Galat password! Access denied.</b>")
+                return
+
+            _PENDING_AUTH.pop(chat_id, None)
+            action = pending["action"]
+            payload = pending["payload"]
+            if action == "get":
+                _ask_source(chat_id, int(payload["count"]))
+            elif action == "check":
+                _send_check_cards(chat_id)
+            elif action == "export":
+                _show_export_menu(chat_id)
+            elif action == "backup":
+                _do_backup(chat_id)
+            elif action == "reset":
+                _do_reset(chat_id, payload["target"])
+            return
+
+    # 2. Otherwise auto-merge incoming uid:password text from MasterBot
     pairs = re.findall(r"(\d{6,15})\s*[:|]\s*([A-Fa-f0-9]{16,128}|\S+)", text)
     if not pairs:
         return
     records = [{"uid": uid, "password": pw} for uid, pw in pairs]
-    added, skipped, _, fresh, _, _ = _merge_records(records, "MasterBot_Live", chat_id=message.chat.id)
+    added, skipped, _, fresh, _, _ = _merge_records(records, "MasterBot_Live", chat_id=chat_id)
     if added > 0:
         _send_temp(
-            message.chat.id,
+            chat_id,
             f"✅ <b>Auto-Saved:</b> <code>{added}</code> new (Skip: <code>{skipped}</code>) | Fresh: <code>{fresh}</code>",
             message.message_id
         )
 
 
-# ==================== INTERACTIVE /GET SESSION ====================
-def _ask_source(chat_id: int, count: int):
-    with _DB_LOCK:
-        db = _load_db()
-    _, fresh, tested, _ = _get_counts(db)
-
-    kb = types.InlineKeyboardMarkup(row_width=2)
-    kb.add(
-        types.InlineKeyboardButton(f"🟢 Fresh IDs ({fresh})", callback_data=f"src:fresh:{count}"),
-        types.InlineKeyboardButton(f"🟡 Tested IDs ({tested})", callback_data=f"src:tested:{count}"),
-    )
-    kb.add(types.InlineKeyboardButton("❌ Cancel", callback_data="cancel_get"))
-
-    sent = bot.send_message(
-        chat_id,
-        f"⚡ <b>𝗦𝗣𝗬𝗥𝗢 𝗦𝗘𝗦𝗦𝗜𝗢𝗡 — 𝗦𝗧𝗘𝗣 𝟭/𝟮</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🔢 <b>Requested :</b> <code>{count}</code> IDs\n\n"
-        f"❓ <b>Kaunsi IDs nikaalni hain?</b>",
-        reply_markup=kb
-    )
-    _schedule_delete(chat_id, sent.message_id, GET_MENU_TIMEOUT_SEC)
-
-
-@bot.message_handler(commands=["get"])
-def handle_get(message):
-    if not _is_allowed(message.from_user.id):
-        return
-    parts = message.text.split()
-    if len(parts) < 2:
-        _send_temp(message.chat.id, "❌ <b>Use:</b> <code>/get &lt;count&gt;</code>\n<i>Example:</i> <code>/get 5</code>", message.message_id)
-        return
-    try:
-        count = int(parts[1])
-        if count <= 0:
-            raise ValueError()
-    except ValueError:
-        _send_temp(message.chat.id, "⚠️ <b>Sahi number daalein!</b> (e.g. <code>/get 5</code>)", message.message_id)
-        return
-    _safe_delete(message.chat.id, message.message_id)
-    _ask_source(message.chat.id, count)
-
-
-@bot.message_handler(commands=["export"])
-def handle_export(message):
-    if not _is_allowed(message.from_user.id):
-        return
-    kb = types.InlineKeyboardMarkup(row_width=2)
-    kb.add(
-        types.InlineKeyboardButton("🟢 Fresh", callback_data="exp_fresh"),
-        types.InlineKeyboardButton("🟡 Tested", callback_data="exp_tested"),
-        types.InlineKeyboardButton("🔵 Work", callback_data="exp_work"),
-        types.InlineKeyboardButton("📦 All IDs", callback_data="exp_all"),
-    )
-    _send_temp(message.chat.id, "📤 <b>Kaunsi bucket ki file export karni hai?</b>", message.message_id, reply_markup=kb)
-
-
-@bot.message_handler(commands=["reset"])
-def handle_reset(message):
-    if not _is_allowed(message.from_user.id):
-        return
-    parts = message.text.split()
-    target = parts[1].lower() if len(parts) >= 2 else ""
-    if target not in ("tested", "work", "all"):
-        _send_temp(
-            message.chat.id,
-            "⚙️ <b>Use:</b>\n"
-            "<code>/reset tested</code> — Tested IDs ko wapas Fresh karein\n"
-            "<code>/reset work</code> — Work IDs ko wapas Fresh karein\n"
-            "<code>/reset all</code> — Saari IDs ko Fresh karein",
-            message.message_id
-        )
-        return
-    moved = 0
-    with _DB_LOCK:
-        db = _load_db()
-        for k, rec in db.items():
-            if not isinstance(rec, dict):
-                continue
-            cur_b = _norm_bucket(rec.get("bucket"))
-            if target == "all" or cur_b == target:
-                if cur_b != "fresh":
-                    db[k]["bucket"] = "fresh"
-                    moved += 1
-        if moved > 0:
-            _save_db(db)
-    if moved > 0:
-        _update_live_dashboard(chat_id=message.chat.id)
-    _send_temp(message.chat.id, f"♻️ <b>Reset Done!</b> <code>{moved}</code> IDs wapas 🟢 <b>Fresh</b> mein move kar di gayi hain.", message.message_id)
-
-
-# ==================== CALLBACK HANDLERS (FIXED /GET & TRANSFER) ====================
+# ==================== CALLBACK HANDLERS ====================
 @bot.callback_query_handler(func=lambda call: True)
 def handle_callbacks(call):
-    if not _is_allowed(call.from_user.id):
-        bot.answer_callback_query(call.id, "Not allowed.", show_alert=True)
-        return
-
     chat_id = call.message.chat.id
     msg_id = call.message.message_id
     data = call.data or ""
@@ -656,20 +685,13 @@ def handle_callbacks(call):
             return
 
         if data == "menu_export":
-            kb = types.InlineKeyboardMarkup(row_width=2)
-            kb.add(
-                types.InlineKeyboardButton("🟢 Fresh", callback_data="exp_fresh"),
-                types.InlineKeyboardButton("🟡 Tested", callback_data="exp_tested"),
-                types.InlineKeyboardButton("🔵 Work", callback_data="exp_work"),
-                types.InlineKeyboardButton("📦 All IDs", callback_data="exp_all"),
-            )
-            _send_temp(chat_id, "📤 <b>Kaunsi bucket ki file export karni hai?</b>", reply_markup=kb)
             bot.answer_callback_query(call.id)
+            _request_password(chat_id, "export")
             return
 
         if data == "menu_check":
             bot.answer_callback_query(call.id)
-            _send_check_cards(chat_id)
+            _request_password(chat_id, "check")
             return
 
         # Step 1 -> Step 2 (supports both "src:fresh:5" and legacy "src_fresh_5")
@@ -833,7 +855,7 @@ def _run_http():
 
 
 if __name__ == "__main__":
-    print(f"⚡ SPYRO GUEST STORE v5 listening on 0.0.0.0:{PORT}", flush=True)
+    print(f"⚡ SPYRO GUEST STORE v6 listening on 0.0.0.0:{PORT}", flush=True)
     threading.Thread(target=_run_http, daemon=True).start()
     print("⚡ SPYRO GUEST STORE Telegram Bot is running...", flush=True)
     bot.infinity_polling(timeout=30, long_polling_timeout=30)
